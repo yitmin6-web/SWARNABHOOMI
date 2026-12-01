@@ -72,6 +72,7 @@ type OfficerUserItem = {
   email: string
   district?: string | null
   province?: string | null
+  visibleCards: string[]
 }
 
 type User = {
@@ -186,7 +187,6 @@ const sectionTitles: Record<Section, { title: string; subtitle: string }> = {
 
 const roleNames = ['Farmer', 'Buyer', 'Government', 'Officer', 'Super Administrator', 'Administrator']
 const now = new Date()
-const greeting = now.getHours() < 12 ? 'Good morning' : now.getHours() < 17 ? 'Good afternoon' : 'Good evening'
 const todayLabel = new Intl.DateTimeFormat('en', { weekday: 'short', day: 'numeric', month: 'short' }).format(now)
 
 async function getJson<T>(path: string): Promise<T> {
@@ -771,6 +771,8 @@ function App() {
                     : 'Here’s what’s happening across your rice ecosystem today.'
                   : currentTitle.subtitle}
               </p>
+              <h1>{currentTitle.title}</h1>
+              <p>{section === 'overview' ? 'Here’s what’s happening across your rice ecosystem today.' : currentTitle.subtitle}</p>
             </div>
             {!isExtensionSection && <div className="heading-actions">
               <span className="live-status"><i /> {loading ? 'Updating' : 'Live data'}</span>
@@ -1856,6 +1858,14 @@ function AdminOverview({
         { title: 'Pending Verifications', value: data?.summary.pendingFieldVerifications ?? 0, foot: 'Fields awaiting review', icon: 'map', color: 'orange', section: 'field-map' as Section },
         { title: 'Active Cultivations', value: safeNum(data?.summary.activeCultivations), foot: `${safeNum(data?.summary.forecastedHarvestTonnes).toFixed(1)} MT forecasted`, icon: 'leaf', color: 'purple', section: 'cultivation' as Section },
       ]
+  const metrics = [
+    { card: 'users', title: 'Network members', value: data?.summary.users ?? '—', foot: 'Across the network', icon: 'users', color: 'green', section: (canManageUsers ? 'users' : 'overview') as Section },
+    { card: 'farms', title: 'Registered farms', value: data?.summary.farms ?? '—', foot: `${data?.farms.reduce((area, farm) => area + farm.areaHectares, 0).toFixed(1) ?? '0.0'} ha registered`, icon: 'farm', color: 'blue', section: 'farms' as Section },
+    { card: 'demandEntries', title: 'Demand entries', value: data?.summary.demandEntries ?? '—', foot: 'Buyer demand entries', icon: 'layers', color: 'orange', section: 'demands' as Section },
+    { card: 'varieties', title: 'Rice varieties', value: data?.summary.varieties ?? '—', foot: 'Available to cultivate', icon: 'leaf', color: 'purple', section: 'varieties' as Section },
+  ]
+  const visibleCards = new Set(data?.summary.visibleCards ?? [])
+  const visibleMetrics = metrics.filter((metric) => visibleCards.has(metric.card))
 
   return (
     <>
@@ -1879,7 +1889,7 @@ function AdminOverview({
       </section>
 
       <section className="metric-grid" aria-label="Network summary">
-        {metrics.map((metric, index) => (
+        {visibleMetrics.map((metric, index) => (
           <button
             className="metric-card"
             key={metric.title}

@@ -50,6 +50,7 @@ builder.Services.AddScoped<IRiceIntelligenceService, RiceIntelligenceService>();
 builder.Services.AddScoped<ICultivationService, CultivationService>();
 builder.Services.AddScoped<IHarvestAndStockService, HarvestAndStockService>();
 builder.Services.AddScoped<IMarketplaceService, MarketplaceService>();
+builder.Services.AddScoped<DashboardOverviewService>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
     {
@@ -187,6 +188,17 @@ api.MapGet("/dashboard", async (
 
     var summary = await dashboardService.GetOverviewAsync(userId, role, cancellationToken);
     return Results.Ok(summary);
+    DashboardOverviewService dashboardService,
+    CancellationToken cancellationToken) =>
+{
+    try
+    {
+        return Results.Ok(await dashboardService.GetOverviewAsync(principal, cancellationToken));
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.Forbid();
+    }
 });
 
 api.MapGet("/users", async (SWARNABHOOMIContext db) =>
