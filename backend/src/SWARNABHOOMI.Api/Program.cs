@@ -216,6 +216,17 @@ api.MapGet("/dashboard", async (
 
     var summary = await dashboardService.GetOverviewAsync(userId, role, cancellationToken);
     return Results.Ok(summary);
+    DashboardOverviewService dashboardService,
+    CancellationToken cancellationToken) =>
+{
+    try
+    {
+        return Results.Ok(await dashboardService.GetOverviewAsync(principal, cancellationToken));
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.Forbid();
+    }
 });
 
 api.MapGet("/users", async (SWARNABHOOMIContext db) =>

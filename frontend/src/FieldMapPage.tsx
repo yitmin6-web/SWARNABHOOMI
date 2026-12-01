@@ -174,6 +174,7 @@ export default function FieldMapPage({ role }: { role: string }) {
     hybrid: { satellite: L.TileLayer; labels: L.TileLayer }
     streets: L.TileLayer
   } | null>(null)
+  const baseLayers = useRef<{ osm: L.TileLayer; satellite: L.TileLayer } | null>(null)
   const fieldsLayer = useRef<L.LayerGroup | null>(null)
   const drawingLayer = useRef<L.LayerGroup | null>(null)
   const drawMode = useRef(false)
@@ -185,6 +186,7 @@ export default function FieldMapPage({ role }: { role: string }) {
   const [queue, setQueue] = useState<VerificationItem[]>([])
   const [selectedField, setSelectedField] = useState<FieldItem | null>(null)
   const [drawPoints, setDrawPoints] = useState<DrawPoint[]>([])
+  const [editingArea, setEditingArea] = useState(0)
   const [isDrawing, setIsDrawing] = useState(false)
   const [farmId, setFarmId] = useState('')
   const [farmName, setFarmName] = useState('')
@@ -318,10 +320,24 @@ export default function FieldMapPage({ role }: { role: string }) {
       hybrid: { satellite: satelliteLayer, labels: labelsOverlay },
       streets: streetsLayer,
     }
+    const mapInstance = L.map(mapElement.current).setView([7.9, 80.7], 7)
+    const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(mapInstance)
+    const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 19,
+      attribution: 'Tiles &copy; Esri',
+    })
+    L.control.layers({
+      OpenStreetMap: osmLayer,
+      Satellite: satelliteLayer,
+    }, undefined, { collapsed: false, position: 'topright' }).addTo(mapInstance)
 
     const fieldGroup = L.layerGroup().addTo(mapInstance)
     const drawingGroup = L.layerGroup().addTo(mapInstance)
     map.current = mapInstance
+    baseLayers.current = { osm: osmLayer, satellite: satelliteLayer }
     fieldsLayer.current = fieldGroup
     drawingLayer.current = drawingGroup
 
@@ -333,11 +349,13 @@ export default function FieldMapPage({ role }: { role: string }) {
       ]
       currentPoints.current = nextPoints
       setDrawPoints(nextPoints)
+      setEditingArea(estimateHectares(nextPoints))
     })
 
     return () => {
       mapInstance.remove()
       map.current = null
+      baseLayers.current = null
       fieldsLayer.current = null
       drawingLayer.current = null
       baseLayersRef.current = null
@@ -460,6 +478,61 @@ export default function FieldMapPage({ role }: { role: string }) {
     layer.clearLayers()
 
     // 1. Render polygon outline & fill
+    drawPoints.forEach(([latitude, longitude], pointIndex) => {
+      const marker = L.marker([latitude, longitude], {
+        draggable: true,
+        icon: L.divIcon({
+          className: 'field-vertex-handle',
+          html: '<span></span>',
+          iconSize: [14, 14],
+          iconAnchor: [7, 7],
+        }),
+      }).addTo(layer)
+      marker.on('drag', (event: L.LeafletEvent) => {
+        const position = (event.target as L.Marker).getLatLng()
+        const preview = [...currentPoints.current]
+        preview[pointIndex] = [position.lat, position.lng]
+        setEditingArea(estimateHectares(preview))
+      })
+      marker.on('dragend', (event: L.LeafletEvent) => {
+        const position = (event.target as L.Marker).getLatLng()
+        const nextPoints = [...currentPoints.current]
+        nextPoints[pointIndex] = [position.lat, position.lng]
+        currentPoints.current = nextPoints
+        setDrawPoints(nextPoints)
+        setEditingArea(estimateHectares(nextPoints))
+      })
+    })
+    if (drawPoints.length > 1) {
+      drawPoints.forEach((point, index) => {
+        const nextPoint = drawPoints[(index + 1) % drawPoints.length]
+        if (index === drawPoints.length - 1 && drawPoints.length < 3) return
+        const midpoint: DrawPoint = [(point[0] + nextPoint[0]) / 2, (point[1] + nextPoint[1]) / 2]
+        const marker = L.marker(midpoint, {
+          draggable: true,
+          icon: L.divIcon({
+            className: 'field-midpoint-handle',
+            html: '<span>+</span>',
+            iconSize: [18, 18],
+            iconAnchor: [9, 9],
+          }),
+        }).addTo(layer)
+        marker.on('drag', (event: L.LeafletEvent) => {
+          const position = (event.target as L.Marker).getLatLng()
+          const preview = [...currentPoints.current]
+          preview.splice(index + 1, 1, [position.lat, position.lng])
+          setEditingArea(estimateHectares(preview))
+        })
+        marker.on('dragend', (event: L.LeafletEvent) => {
+          const position = (event.target as L.Marker).getLatLng()
+          const nextPoints = [...currentPoints.current]
+          nextPoints.splice(index + 1, 0, [position.lat, position.lng])
+          currentPoints.current = nextPoints
+          setDrawPoints(nextPoints)
+          setEditingArea(estimateHectares(nextPoints))
+        })
+      })
+    }
     if (drawPoints.length >= 3) {
       L.polygon(drawPoints, {
         color: '#34d399',
@@ -539,6 +612,8 @@ export default function FieldMapPage({ role }: { role: string }) {
     setNotice(
       'Click the map to place boundary vertices (minimum 3 points). Vertices can be dragged or deleted, and new points added via "+".',
     )
+    setEditingArea(0)
+    setNotice('Click the map to mark the paddy field boundary. Use at least three points.')
   }
 
   const finishDrawing = () => {
@@ -554,6 +629,7 @@ export default function FieldMapPage({ role }: { role: string }) {
     setIsDrawing(false)
     currentPoints.current = []
     setDrawPoints([])
+    setEditingArea(0)
     setNotice('')
   }
 
@@ -708,6 +784,48 @@ export default function FieldMapPage({ role }: { role: string }) {
                   placeholder="e.g. Parakrama Plot A"
                   required
                   maxLength={120}
+            {canCreate && farms.length === 0 && (
+              <form className="extension-form farm-create-form" onSubmit={(event) => void createFarm(event)}>
+                <h3>Register a farm</h3>
+                <label>Farm name<input value={farmName} onChange={(event) => setFarmName(event.target.value)} required maxLength={120} /></label>
+                <label>Farm area (ha)<input type="number" min="0.01" step="0.01" value={farmArea} onChange={(event) => setFarmArea(event.target.value)} required /></label>
+                <label>District<input value={district} onChange={(event) => setDistrict(event.target.value)} maxLength={120} /></label>
+                <label>Province<input value={province} onChange={(event) => setProvince(event.target.value)} maxLength={120} /></label>
+                <button className="extension-primary-button" disabled={busy}>Save farm</button>
+              </form>
+            )}
+            {canCreate && farms.length > 0 && (
+              <form className="extension-form field-create-form" onSubmit={(event) => void createField(event)}>
+                <h3>Add a field boundary</h3>
+                <div className="field-form-row">
+                  <label>Farm
+                    <select value={farmId} onChange={(event) => setFarmId(event.target.value)} required>
+                      {farms.map((farm) => <option key={farm.id} value={farm.id}>{farm.name}</option>)}
+                    </select>
+                  </label>
+                  <label>Field name<input value={fieldName} onChange={(event) => setFieldName(event.target.value)} required maxLength={120} /></label>
+                </div>
+                <button className="extension-primary-button" disabled={busy || drawPoints.length < 3}>Submit for verification</button>
+              </form>
+            )}
+            <section className="extension-form field-drawing-form" aria-labelledby="field-drawing-title">
+              <h3 id="field-drawing-title">Mark a paddy field area</h3>
+              <p>Click the map to place boundary points. At least three points are needed to create a polygon.</p>
+              <div className="field-drawing-actions">
+                <button type="button" className="extension-secondary-button" onClick={isDrawing ? finishDrawing : startDrawing}>
+                  {isDrawing ? 'Finish marking' : 'Mark field area'}
+                </button>
+                <button type="button" className="extension-secondary-button" onClick={clearDrawing} disabled={drawPoints.length === 0}>Clear points</button>
+                <span>{drawPoints.length} points · {(drawPoints.length ? editingArea : 0).toFixed(2)} ha</span>
+              </div>
+              <div className="field-coordinate-export">
+                <label htmlFor="field-boundary-geojson">Boundary coordinates (GeoJSON Polygon)</label>
+                <textarea
+                  id="field-boundary-geojson"
+                  value={boundaryGeoJson}
+                  readOnly
+                  rows={6}
+                  placeholder="Mark at least three points on the map to generate coordinates."
                 />
               </label>
               <label>
@@ -917,6 +1035,8 @@ export default function FieldMapPage({ role }: { role: string }) {
               <button type="button" onClick={fitSriLanka}>
                 Show Sri Lanka
               </button>
+               <span>OpenStreetMap / Satellite · click a boundary to inspect it</span>
+              <button type="button" onClick={fitSriLanka}>Show Sri Lanka</button>
             </div>
             <div
               className="field-map-canvas"
