@@ -1,9 +1,12 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Threading.RateLimiting;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Caching.Memory;
 using SWARNABHOOMI.Api.Assistant;
 using SWARNABHOOMI.Core.Entities;
 using SWARNABHOOMI.Core.Enums;
@@ -41,9 +44,35 @@ builder.Services.AddHttpClient("open-meteo", client =>
 builder.Services.AddHttpClient("cbsl-prices", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(20);
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("SWARNABHOOMI/1.0");
+    client.DefaultRequestHeaders.UserAgent.ParseAdd(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    client.DefaultRequestHeaders.TryAddWithoutValidation(
+        "Accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8");
+    client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+    client.DefaultRequestHeaders.Referrer = new Uri("https://www.cbsl.gov.lk/en/statistics/economic-indicators");
+    client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true };
+})
+.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AutomaticDecompression = DecompressionMethods.All,
+    AllowAutoRedirect = true,
+    UseCookies = true,
+    CookieContainer = new CookieContainer()
+});
+builder.Services.AddHttpClient("google-weather", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(6);
 });
 builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
+builder.Services.AddScoped<IAssistantWeatherForecastService>(sp =>
+    new AssistantWeatherForecastService(
+        sp.GetRequiredService<SWARNABHOOMIContext>(),
+        sp.GetRequiredService<IMemoryCache>(),
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<ILogger<AssistantWeatherForecastService>>(),
+        sp.GetRequiredService<IHttpClientFactory>().CreateClient("google-weather")));
+builder.Services.AddScoped<IAssistantContextIntelligenceService, AssistantContextIntelligenceService>();
 builder.Services.AddScoped<IGovernanceNotificationService, GovernanceNotificationService>();
 builder.Services.AddScoped<IDashboardOverviewService, DashboardOverviewService>();
 builder.Services.AddScoped<IRiceIntelligenceService, RiceIntelligenceService>();
@@ -437,12 +466,14 @@ api.MapLiveDataEndpoints();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<SWARNABHOOMIContext>();
+    var passwordHasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>();
     DatabaseInitializer.Migrate(db);
     DbSeeder.Seed(db);
     AuthEndpoints.EnsureBootstrapAdministrator(
         db,
-        scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>(),
+        passwordHasher,
         app.Configuration);
+    await SyntheticTestDataSeeder.SeedAsync(db, passwordHasher.HashPassword);
 }
 
 app.Run();
