@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using SWARNABHOOMI.Core.Entities;
 using SWARNABHOOMI.Infrastructure.Data;
+using SWARNABHOOMI.Services;
 
 namespace SWARNABHOOMI.Api.FieldMap;
 
@@ -18,6 +19,7 @@ public static class FieldMapEndpoints
         fieldMap.MapPost("/fields", CreateField);
         fieldMap.MapGet("/verification-queue", GetVerificationQueue);
         fieldMap.MapPost("/fields/{fieldId:guid}/verification", ReviewField);
+        fieldMap.MapPost("/fields/{id:guid}/verify", VerifyField);
 
         return endpoints;
     }
@@ -25,11 +27,13 @@ public static class FieldMapEndpoints
     private static async Task<IResult> GetMap(
         ClaimsPrincipal principal,
         SWARNABHOOMIContext db,
+        IGovernanceNotificationService governanceService,
         CancellationToken cancellationToken)
     {
         var role = principal.FindFirstValue(ClaimTypes.Role);
         var userId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
-        var query = db.Fields.AsNoTracking().Include(field => field.Farm).AsQueryable();
+        var query = db.Fields.AsNoTracking().Include(field => field.Farm).ThenInclude(farm => farm.User).AsQueryable();
+        var assignedDistricts = new List<string>();
 
         if (role == "Farmer")
         {
@@ -47,17 +51,12 @@ public static class FieldMapEndpoints
                 return Results.Forbid();
             }
 
-            var districts = await db.OfficerAssignments
-                .AsNoTracking()
-                .Where(assignment => assignment.UserId == officerId && assignment.IsActive)
-                .Select(assignment => assignment.District)
-                .Distinct()
-                .ToListAsync(cancellationToken);
+            assignedDistricts = (await governanceService.GetAssignedDistrictsForOfficerAsync(officerId, cancellationToken)).ToList();
 
             query = query.Where(field =>
-                field.Farm.District != null && districts.Contains(field.Farm.District));
+                field.Farm.District != null && assignedDistricts.Contains(field.Farm.District));
         }
-        else if (role is not ("Government" or "Buyer" or "SuperAdmin"))
+        else if (role is not ("Government" or "Buyer" or "SuperAdmin" or "Developer"))
         {
             return Results.Forbid();
         }
@@ -74,10 +73,15 @@ public static class FieldMapEndpoints
                 field.Longitude,
                 field.Farm.District,
                 field.Farm.Province,
-                OwnerName = field.Farm.User.FirstName + " " + field.Farm.User.LastName,
-                VerificationStatus = field.Verifications
+                FarmerName = (field.Farm.User.FirstName + " " + field.Farm.User.LastName).Trim(),
+                LatestVerification = field.Verifications
                     .OrderByDescending(verification => verification.CreatedAt)
-                    .Select(verification => verification.Status)
+                    .Select(verification => new
+                    {
+                        verification.Status,
+                        verification.ReviewNotes,
+                        verification.ReviewedAt
+                    })
                     .FirstOrDefault()
             })
             .ToListAsync(cancellationToken);
@@ -89,8 +93,8 @@ public static class FieldMapEndpoints
                 .Select(group => new FieldRegionSummary(
                     group.Key,
                     group.Count(),
-                    group.Count(field => field.VerificationStatus == "Verified"),
-                    group.Where(field => field.VerificationStatus == "Verified").Sum(field => field.AreaHectares)))
+                    group.Count(field => (field.LatestVerification?.Status ?? "Pending") == "Verified"),
+                    group.Where(field => (field.LatestVerification?.Status ?? "Pending") == "Verified").Sum(field => field.AreaHectares)))
                 .OrderBy(region => region.District)
                 .ToArray();
 
@@ -107,8 +111,12 @@ public static class FieldMapEndpoints
             field.Longitude,
             field.District,
             field.Province,
-            field.OwnerName.Trim(),
-            field.VerificationStatus ?? "Unverified"));
+            field.FarmerName,
+            field.LatestVerification?.Status ?? "Pending",
+            field.LatestVerification?.ReviewNotes,
+            field.LatestVerification?.ReviewedAt,
+            field.FarmerName,
+            field.District != null && assignedDistricts.Contains(field.District)));
 
         return Results.Ok(new FieldMapResponse("fields", visibleFields, []));
     }
@@ -196,6 +204,10 @@ public static class FieldMapEndpoints
             return Results.BadRequest(new { error = geometryError });
         }
 
+        var areaHectares = request.AreaHectares.HasValue && request.AreaHectares.Value > 0
+            ? Math.Round(request.AreaHectares.Value, 4)
+            : boundary.AreaHectares;
+
         var farm = await db.Farms.SingleOrDefaultAsync(
             candidate => candidate.Id == request.FarmId && candidate.UserId == farmerId,
             cancellationToken);
@@ -204,7 +216,7 @@ public static class FieldMapEndpoints
             return Results.NotFound(new { error = "Farm not found." });
         }
 
-        if (farm.AreaHectares > 0 && boundary.AreaHectares > farm.AreaHectares)
+        if (farm.AreaHectares > 0 && areaHectares > farm.AreaHectares)
         {
             return Results.BadRequest(new { error = "The field boundary area cannot exceed the registered farm area." });
         }
@@ -228,7 +240,7 @@ public static class FieldMapEndpoints
         {
             FarmId = farm.Id,
             Name = request.Name.Trim(),
-            AreaHectares = boundary.AreaHectares,
+            AreaHectares = areaHectares,
             Latitude = boundary.CenterLatitude,
             Longitude = boundary.CenterLongitude,
             BoundaryGeoJson = request.BoundaryGeoJson
@@ -259,52 +271,83 @@ public static class FieldMapEndpoints
     private static async Task<IResult> GetVerificationQueue(
         ClaimsPrincipal principal,
         SWARNABHOOMIContext db,
+        IGovernanceNotificationService governanceService,
         CancellationToken cancellationToken)
     {
         var role = principal.FindFirstValue(ClaimTypes.Role);
-        if (role is not ("Officer" or "Government") ||
-            (role == "Officer" && !Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out _)))
+        if (role is not ("Officer" or "Government" or "SuperAdmin" or "Developer") ||
+            !Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
         {
             return Results.Forbid();
         }
 
-        var query = db.FieldVerifications
-            .AsNoTracking()
-            .Where(verification => verification.Status == "Pending")
-            .Include(verification => verification.Field)
-            .ThenInclude(field => field.Farm)
-            .ThenInclude(farm => farm.User)
-            .AsQueryable();
-
+        var assignedDistricts = new List<string>();
         if (role == "Officer")
         {
-            var officerId = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier)!);
-            var districts = await db.OfficerAssignments
-                .AsNoTracking()
-                .Where(assignment => assignment.UserId == officerId && assignment.IsActive)
-                .Select(assignment => assignment.District)
-                .Distinct()
-                .ToListAsync(cancellationToken);
-            query = query.Where(verification =>
-                verification.Field.Farm.District != null && districts.Contains(verification.Field.Farm.District));
+            assignedDistricts = (await governanceService.GetAssignedDistrictsForOfficerAsync(userId, cancellationToken)).ToList();
         }
 
-        var queue = await query
-            .OrderBy(verification => verification.CreatedAt)
-            .Select(verification => new
+        var query = db.Fields
+            .AsNoTracking()
+            .Include(field => field.Farm)
+            .ThenInclude(farm => farm.User)
+            .Include(field => field.Verifications)
+            .Where(field => !field.Verifications.Any() ||
+                field.Verifications.OrderByDescending(v => v.CreatedAt).Select(v => v.Status).FirstOrDefault() == "Pending")
+            .AsQueryable();
+
+        if (role == "Officer" && assignedDistricts.Count > 0)
+        {
+            query = query.Where(field =>
+                field.Farm.District != null && assignedDistricts.Contains(field.Farm.District));
+        }
+
+        var rawQueue = await query
+            .OrderBy(field => field.CreatedAt)
+            .Select(field => new
             {
-                verification.Id,
-                fieldId = verification.FieldId,
-                fieldName = verification.Field.Name,
-                farmName = verification.Field.Farm.Name,
-                ownerName = verification.Field.Farm.User.FirstName + " " + verification.Field.Farm.User.LastName,
-                verification.Field.AreaHectares,
-                verification.Field.BoundaryGeoJson,
-                district = verification.Field.Farm.District,
-                verification.ReviewNotes,
-                submittedAt = verification.CreatedAt
+                id = field.Id,
+                fieldId = field.Id,
+                fieldName = field.Name,
+                farmName = field.Farm.Name,
+                ownerName = (field.Farm.User.FirstName + " " + field.Farm.User.LastName).Trim(),
+                farmerName = (field.Farm.User.FirstName + " " + field.Farm.User.LastName).Trim(),
+                areaHectares = field.AreaHectares,
+                boundaryGeoJson = field.BoundaryGeoJson,
+                district = field.Farm.District,
+                province = field.Farm.Province,
+                reviewNotes = field.Verifications
+                    .OrderByDescending(v => v.CreatedAt)
+                    .Select(v => v.ReviewNotes)
+                    .FirstOrDefault(),
+                status = field.Verifications
+                    .OrderByDescending(v => v.CreatedAt)
+                    .Select(v => v.Status)
+                    .FirstOrDefault() ?? "Pending",
+                submittedAt = field.CreatedAt
             })
             .ToListAsync(cancellationToken);
+
+        var queue = rawQueue.Select(field => new
+        {
+            field.id,
+            field.fieldId,
+            field.fieldName,
+            field.farmName,
+            field.ownerName,
+            field.farmerName,
+            field.areaHectares,
+            field.boundaryGeoJson,
+            field.district,
+            field.province,
+            field.reviewNotes,
+            field.status,
+            field.submittedAt,
+            isAssignedDistrict = field.district != null && assignedDistricts.Contains(field.district)
+        })
+        .OrderByDescending(f => f.isAssignedDistrict)
+        .ThenBy(f => f.submittedAt)
+        .ToList();
 
         return Results.Ok(queue);
     }
@@ -314,10 +357,12 @@ public static class FieldMapEndpoints
         ReviewFieldRequest request,
         ClaimsPrincipal principal,
         SWARNABHOOMIContext db,
+        IRiceIntelligenceService intelligenceService,
+        IGovernanceNotificationService governanceService,
         CancellationToken cancellationToken)
     {
         var role = principal.FindFirstValue(ClaimTypes.Role);
-        if (role is not ("Officer" or "Government") ||
+        if (role is not ("Officer" or "Government" or "SuperAdmin" or "Developer") ||
             !Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var reviewerId))
         {
             return Results.Forbid();
@@ -351,6 +396,20 @@ public static class FieldMapEndpoints
             }
         }
 
+        var pendingVerifications = await db.FieldVerifications
+            .Where(v => v.FieldId == fieldId && v.Status == "Pending")
+            .ToListAsync(cancellationToken);
+
+        foreach (var pending in pendingVerifications)
+        {
+            pending.Status = request.Status;
+            pending.ReviewerId = reviewerId.ToString();
+            pending.ReviewedAt = DateTime.UtcNow;
+            pending.ReviewNotes = request.Notes?.Trim();
+            pending.UpdatedAt = DateTime.UtcNow;
+            pending.UpdatedBy = reviewerId.ToString();
+        }
+
         var verification = new FieldVerification
         {
             FieldId = fieldId,
@@ -360,7 +419,12 @@ public static class FieldMapEndpoints
             ReviewNotes = request.Notes?.Trim(),
             CreatedBy = reviewerId.ToString()
         };
-        db.FieldVerifications.Add(verification);
+
+        if (pendingVerifications.Count == 0)
+        {
+            db.FieldVerifications.Add(verification);
+        }
+
         db.AuditLogs.Add(CreateAuditLog(
             reviewerId,
             $"Field{request.Status}",
@@ -369,7 +433,111 @@ public static class FieldMapEndpoints
             request.Notes?.Trim()));
         await db.SaveChangesAsync(cancellationToken);
 
+        await intelligenceService.RecalculateForecastsForFieldAsync(fieldId, cancellationToken);
+
+        await governanceService.NotifyFieldVerificationDecisionAsync(
+            fieldId,
+            request.Status == "Verified",
+            request.Notes?.Trim(),
+            cancellationToken);
+
         return Results.Ok(new { fieldId, verification.Status, verification.ReviewedAt, verification.ReviewNotes });
+    }
+
+    private static async Task<IResult> VerifyField(
+        Guid id,
+        VerifyFieldRequest request,
+        ClaimsPrincipal principal,
+        SWARNABHOOMIContext db,
+        IRiceIntelligenceService intelligenceService,
+        IGovernanceNotificationService governanceService,
+        CancellationToken cancellationToken)
+    {
+        var role = principal.FindFirstValue(ClaimTypes.Role);
+        if (role is not ("SuperAdmin" or "Developer" or "Officer" or "Government") ||
+            !Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var reviewerId))
+        {
+            return Results.Forbid();
+        }
+
+        var field = await db.Fields
+            .Include(candidate => candidate.Farm)
+            .SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+        if (field is null)
+        {
+            return Results.NotFound(new { error = "Field not found." });
+        }
+
+        if (role == "Officer")
+        {
+            var isAssigned = await db.OfficerAssignments.AnyAsync(
+                assignment => assignment.UserId == reviewerId &&
+                    assignment.IsActive &&
+                    assignment.District == field.Farm.District,
+                cancellationToken);
+            if (!isAssigned)
+            {
+                return Results.Forbid();
+            }
+        }
+
+        var newStatus = request.Approved ? "Verified" : "Rejected";
+        var reviewedAt = DateTime.UtcNow;
+        var notes = request.Notes?.Trim();
+
+        var pendingVerifications = await db.FieldVerifications
+            .Where(v => v.FieldId == id && v.Status == "Pending")
+            .ToListAsync(cancellationToken);
+
+        foreach (var pending in pendingVerifications)
+        {
+            pending.Status = newStatus;
+            pending.ReviewerId = reviewerId.ToString();
+            pending.ReviewedAt = reviewedAt;
+            pending.ReviewNotes = notes;
+            pending.UpdatedAt = reviewedAt;
+            pending.UpdatedBy = reviewerId.ToString();
+        }
+
+        var verification = new FieldVerification
+        {
+            FieldId = id,
+            Status = newStatus,
+            ReviewerId = reviewerId.ToString(),
+            ReviewedAt = reviewedAt,
+            ReviewNotes = notes,
+            CreatedBy = reviewerId.ToString()
+        };
+
+        if (pendingVerifications.Count == 0)
+        {
+            db.FieldVerifications.Add(verification);
+        }
+
+        db.AuditLogs.Add(CreateAuditLog(
+            reviewerId,
+            "FieldVerificationUpdated",
+            nameof(Field),
+            id,
+            notes));
+
+        await db.SaveChangesAsync(cancellationToken);
+
+        await intelligenceService.RecalculateForecastsForFieldAsync(id, cancellationToken);
+
+        await governanceService.NotifyFieldVerificationDecisionAsync(
+            id,
+            request.Approved,
+            notes,
+            cancellationToken);
+
+        return Results.Ok(new
+        {
+            fieldId = id,
+            status = newStatus,
+            reviewedAt,
+            reviewNotes = notes
+        });
     }
 
     private static AuditLog CreateAuditLog(
@@ -395,9 +563,11 @@ public sealed record CreateFarmRequest(
     string? District,
     string? Province);
 
-public sealed record CreateFieldRequest(Guid FarmId, string Name, string BoundaryGeoJson);
+public sealed record CreateFieldRequest(Guid FarmId, string Name, string BoundaryGeoJson, decimal? AreaHectares = null);
 
 public sealed record ReviewFieldRequest(string Status, string? Notes);
+
+public sealed record VerifyFieldRequest(bool Approved, string? Notes);
 
 public sealed record MyFarmResponse(
     Guid Id,
@@ -417,7 +587,11 @@ public sealed record FieldMapItem(
     string? District,
     string? Province,
     string OwnerName,
-    string VerificationStatus);
+    string VerificationStatus,
+    string? VerifierNotes = null,
+    DateTime? VerifiedAt = null,
+    string? FarmerName = null,
+    bool? IsAssignedDistrict = null);
 
 public sealed record FieldRegionSummary(
     string District,

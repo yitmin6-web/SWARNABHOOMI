@@ -8,8 +8,13 @@ using SWARNABHOOMI.Api.Assistant;
 using SWARNABHOOMI.Core.Entities;
 using SWARNABHOOMI.Core.Enums;
 using SWARNABHOOMI.Api.Authentication;
+using SWARNABHOOMI.Api.Cultivation;
 using SWARNABHOOMI.Api.FieldMap;
+using SWARNABHOOMI.Api.Governance;
+using SWARNABHOOMI.Api.HarvestAndStock;
+using SWARNABHOOMI.Api.Intelligence;
 using SWARNABHOOMI.Api.LiveData;
+using SWARNABHOOMI.Api.Marketplace;
 using SWARNABHOOMI.Api.Members;
 using SWARNABHOOMI.Infrastructure.Data;
 using SWARNABHOOMI.Services;
@@ -39,6 +44,12 @@ builder.Services.AddHttpClient("cbsl-prices", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd("SWARNABHOOMI/1.0");
 });
 builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
+builder.Services.AddScoped<IGovernanceNotificationService, GovernanceNotificationService>();
+builder.Services.AddScoped<IDashboardOverviewService, DashboardOverviewService>();
+builder.Services.AddScoped<IRiceIntelligenceService, RiceIntelligenceService>();
+builder.Services.AddScoped<ICultivationService, CultivationService>();
+builder.Services.AddScoped<IHarvestAndStockService, HarvestAndStockService>();
+builder.Services.AddScoped<IMarketplaceService, MarketplaceService>();
 builder.Services.AddScoped<DashboardOverviewService>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
@@ -148,13 +159,35 @@ app.MapGet("/api/health", () => Results.Ok(new
 
 app.MapAuthEndpoints();
 app.MapFieldMapEndpoints();
+app.MapCultivationEndpoints();
+app.MapRiceIntelligenceEndpoints();
+app.MapHarvestAndStockEndpoints();
 app.MapAssistantEndpoints();
 app.MapMemberDetailsEndpoints();
+app.MapMarketplaceEndpoints();
+app.MapGovernanceEndpoints();
 
 var api = app.MapGroup("/api").RequireAuthorization();
 
 api.MapGet("/dashboard", async (
     ClaimsPrincipal principal,
+    IDashboardOverviewService dashboardService,
+    CancellationToken cancellationToken) =>
+{
+    var userIdString = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+    if (!Guid.TryParse(userIdString, out var userId))
+    {
+        return Results.Unauthorized();
+    }
+
+    var roleString = principal.FindFirstValue(ClaimTypes.Role);
+    if (!Enum.TryParse<UserRole>(roleString, out var role))
+    {
+        return Results.Forbid();
+    }
+
+    var summary = await dashboardService.GetOverviewAsync(userId, role, cancellationToken);
+    return Results.Ok(summary);
     DashboardOverviewService dashboardService,
     CancellationToken cancellationToken) =>
 {
@@ -317,10 +350,44 @@ api.MapGet("/rice-varieties", async (SWARNABHOOMIContext db) =>
         })
         .ToListAsync()));
 
-api.MapGet("/farms", async (SWARNABHOOMIContext db) =>
-    Results.Ok(await db.Farms
-        .AsNoTracking()
-        .Include(f => f.User)
+api.MapGet("/farms", async (
+    ClaimsPrincipal principal,
+    SWARNABHOOMIContext db,
+    CancellationToken cancellationToken) =>
+{
+    var roleString = principal.FindFirstValue(ClaimTypes.Role);
+    var userIdString = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+    Guid.TryParse(userIdString, out var userId);
+    Enum.TryParse<UserRole>(roleString, out var role);
+
+    var query = db.Farms.AsNoTracking().Include(f => f.User).AsQueryable();
+
+    if (role == UserRole.Farmer)
+    {
+        query = query.Where(f => f.UserId == userId);
+    }
+    else if (role == UserRole.Buyer)
+    {
+        return Results.Ok(Array.Empty<object>());
+    }
+    else if (role == UserRole.Officer)
+    {
+        var districts = await db.OfficerAssignments
+            .AsNoTracking()
+            .Where(assignment => assignment.UserId == userId && assignment.IsActive)
+            .Select(assignment => assignment.District)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        query = query.Where(f => f.District != null && districts.Contains(f.District));
+    }
+    else if (role is not (UserRole.Government or UserRole.SuperAdmin or UserRole.Developer))
+    {
+        return Results.Forbid();
+    }
+
+    var farms = await query
+        .OrderBy(f => f.Name)
         .Select(f => new
         {
             f.Id,
@@ -332,7 +399,10 @@ api.MapGet("/farms", async (SWARNABHOOMIContext db) =>
             farmOwner = f.User.FirstName + " " + f.User.LastName,
             f.CreatedAt
         })
-        .ToListAsync()));
+        .ToListAsync(cancellationToken);
+
+    return Results.Ok(farms);
+});
 
 api.MapPost("/farms", async (CreateFarmRequest request, SWARNABHOOMIContext db) =>
 {
@@ -363,24 +433,6 @@ api.MapPost("/farms", async (CreateFarmRequest request, SWARNABHOOMIContext db) 
     .RequireAuthorization("AdminOnly");
 
 api.MapLiveDataEndpoints();
-
-api.MapGet("/demands", async (SWARNABHOOMIContext db) =>
-    Results.Ok(await db.Demands
-        .AsNoTracking()
-        .OrderByDescending(d => d.CreatedAt)
-        .Select(d => new
-        {
-            d.Id,
-            d.OwnerId,
-            d.District,
-            d.Season,
-            d.Status,
-            d.PeriodStart,
-            d.PeriodEnd,
-            d.Notes,
-            d.CreatedAt
-        })
-        .ToListAsync()));
 
 using (var scope = app.Services.CreateScope())
 {
