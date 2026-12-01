@@ -79,6 +79,7 @@ builder.Services.AddScoped<IRiceIntelligenceService, RiceIntelligenceService>();
 builder.Services.AddScoped<ICultivationService, CultivationService>();
 builder.Services.AddScoped<IHarvestAndStockService, HarvestAndStockService>();
 builder.Services.AddScoped<IMarketplaceService, MarketplaceService>();
+builder.Services.AddScoped<DashboardOverviewService>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
     {
